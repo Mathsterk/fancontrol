@@ -5,10 +5,11 @@ by reading CPU temperatures and setting the fan zones manually.
 """
 import getopt
 import logging
+import math
 import signal
 import sys
 from array import array
-from time import sleep
+from time import monotonic, sleep
 
 import pyipmi
 import pyipmi.interfaces
@@ -22,6 +23,11 @@ LOOP_INTERVAL = 3
 # Consecutive loops without a CPU temperature before giving up and
 # handing control back to the BMC
 MAX_FAILED_READS = 10
+
+# Defaults for the optional ramp-down settings: seconds to hold the speed
+# before slowing down, and percent per second to slow down by after that
+DEFAULT_RAMP_DOWN_HOLD = 30
+DEFAULT_RAMP_DOWN_RATE = 0.5
 
 SENSOR_RECORD_TYPES = (
     pyipmi.sdr.SDR_TYPE_FULL_SENSOR_RECORD,
@@ -56,6 +62,13 @@ def handle_exception(message, error=None, exit_code=None):
 
     if exit_code is not None:
         sys.exit(exit_code)
+
+
+def is_finite_number(value):
+    """
+    Whether a config value is a usable number (YAML booleans, inf and nan are not)
+    """
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 class IPMI:
@@ -115,12 +128,22 @@ class IPMI:
         if not cfg.get("temp_speed"):
             handle_exception("Please define 'temp_speed'", exit_code=2)
 
+        ramp_down_hold = cfg.get("ramp_down_hold", DEFAULT_RAMP_DOWN_HOLD)
+        if not is_finite_number(ramp_down_hold) or ramp_down_hold < 0:
+            handle_exception("'ramp_down_hold' must be a number of seconds, 0 or more", exit_code=2)
+
+        ramp_down_rate = cfg.get("ramp_down_rate", DEFAULT_RAMP_DOWN_RATE)
+        if not is_finite_number(ramp_down_rate) or ramp_down_rate <= 0:
+            handle_exception("'ramp_down_rate' must be a number of percent per second above 0", exit_code=2)
+
         self.configuration = {
             "port": ipmi_config.get("port", 623),
             "hostname": ipmi_config["hostname"],
             "username": ipmi_config["username"],
             "password": ipmi_config["password"],
-            "temp_speed_curve": cfg["temp_speed"]
+            "temp_speed_curve": cfg["temp_speed"],
+            "ramp_down_hold": ramp_down_hold,
+            "ramp_down_rate": ramp_down_rate
         }
 
         logger.info("Configuration loaded successfully")
@@ -362,6 +385,42 @@ def interpolate_speed(temperature_dict, target_temp):
     return low_speed + (high_speed - low_speed) * (target_temp - low_temp) / (high_temp - low_temp)
 
 
+class RampDown:
+    """
+    Follows the curve up immediately, but only slows down after the curve has asked
+    for less for `hold` seconds, and then by at most `rate` percent per second
+    """
+
+    # pylint: disable=too-few-public-methods
+
+    def __init__(self, hold, rate):
+        self.hold = hold
+        self.rate = rate
+        self.speed = None
+        self.last_update = None
+        self.lower_since = None
+
+    def update(self, curve_speed, now):
+        """
+        Returns the fan speed (percent) to use at time `now` (monotonic seconds)
+        """
+        if self.speed is None or curve_speed >= self.speed:
+            self.speed = float(curve_speed)
+            self.lower_since = None
+        else:
+            if self.lower_since is None:
+                self.lower_since = now
+            ramp_start = self.last_update
+            if self.hold > 0:
+                # Time spent holding doesn't count towards the ramp
+                ramp_start = max(ramp_start, self.lower_since + self.hold)
+            if now > ramp_start:
+                self.speed = max(curve_speed, self.speed - self.rate * (now - ramp_start))
+
+        self.last_update = now
+        return self.speed
+
+
 def get_opts():
     """
     Parses command line options
@@ -381,6 +440,8 @@ def control_loop(ipmicontroller):
     """
     Reads temperatures and sets fan speeds until something goes wrong
     """
+    configuration = ipmicontroller.configuration
+    ramp_down = RampDown(configuration["ramp_down_hold"], configuration["ramp_down_rate"])
     failed_reads = 0
     while True:
         cpu_temps = ipmicontroller.get_sensor_readings(ipmicontroller.cpu_temp_sensor_ids)
@@ -398,14 +459,15 @@ def control_loop(ipmicontroller):
         cpu_temp = max(cpu_temps)
         ambient_temp = max(ambient_temps) if ambient_temps else None
 
-        target_pct = interpolate_speed(ipmicontroller.configuration["temp_speed_curve"], cpu_temp)
-        targetspeed = round(target_pct * 2.55)
+        curve_pct = interpolate_speed(configuration["temp_speed_curve"], cpu_temp)
+        targetspeed = round(ramp_down.update(curve_pct, monotonic()) * 2.55)
 
         logger.info("status", extra={
             "ambient_temp": ambient_temp,
             "cpu_temp": cpu_temp,
             "target_speed": targetspeed,
-            "target_speed_pct": int(targetspeed / 255 * 100)
+            "target_speed_pct": int(targetspeed / 255 * 100),
+            "curve_speed_pct": round(curve_pct, 1)
         })
 
         ipmicontroller.set_fanspeed(targetspeed)
