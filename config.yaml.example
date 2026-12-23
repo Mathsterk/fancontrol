@@ -11,3 +11,7 @@ temp_speed:
   50: 50
   55: 75
   60: 100
+# Optional: seconds to hold the fan speed before slowing down (default 30)
+ramp_down_hold: 30
+# Optional: how fast to slow down after that, in percent per second (default 0.5)
+ramp_down_rate: 0.5
